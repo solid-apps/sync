@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>sync</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.json">
+<style>
+  :root{ --slate:#2a3140; --accent:#0ea5e9; --line:#e2e6eb; --mut:#6b7480; --ok:#16a34a; --bad:#b91c1c; }
+  *{box-sizing:border-box}
+  body{margin:0;font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1f2733;background:#f4f6f8}
+  .top{display:flex;align-items:center;gap:.6rem;background:var(--slate);color:#fff;padding:.7rem 1rem}
+  .top b{font-weight:800;letter-spacing:.04em}
+  .top a{margin-left:auto;color:#aeb6c2;text-decoration:none;font-size:.85rem}
+  .wrap{max-width:680px;margin:0 auto;padding:1rem}
+  .card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:.9rem 1rem;margin-bottom:1rem}
+  .card h3{margin:.1rem 0 .6rem;font-size:1rem}
+  label{display:block;font-size:.8rem;color:var(--mut);font-weight:600;margin:.5rem 0 .15rem}
+  input{width:100%;font:13px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:7px;padding:.45rem .55rem}
+  input:focus{outline:none;border-color:var(--accent)}
+  .row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:.55rem 1rem;font:inherit;font-weight:600;cursor:pointer}
+  button.ghost{background:#fff;color:#1f2733;border:1px solid var(--line);font-weight:500}
+  button:disabled{opacity:.6;cursor:default}
+  .muted{color:var(--mut)}
+  .hint{font-size:.82rem;color:var(--mut)}
+  #log{font:12px/1.5 ui-monospace,Menlo,monospace;background:#0e1116;color:#cbd5e1;border-radius:10px;padding:.7rem .8rem;max-height:34vh;overflow:auto;white-space:pre-wrap}
+  #log .ok{color:#86efac}.l-bad{color:#fca5a5}
+  .pk{font:11px ui-monospace,Menlo,monospace;color:var(--mut);word-break:break-all}
+  .warn{background:#fffaf0;border:1px solid #fde6c0;border-radius:8px;padding:.5rem .7rem;font-size:.82rem;margin-top:.5rem}
+</style>
+</head>
+<body>
+<div class="top"><b>sync</b><a href="../../../">root</a></div>
+<div class="wrap"><div id="app"></div></div>
+
+<script src="https://unpkg.com/xlogin"></script>
+<script>
+// sync - sync a folder of small JSON-LD resources between your pods/devices over
+// nostr relays (reachable on LAN or the public internet, sidestepping the pod
+// reachability ceiling). Manual push/pull, last-write-wins.
+//
+// Each resource becomes a NIP-78 parameterized-replaceable event (kind 30078,
+// d-tag = filename) signed by a did:nostr "sync key" - relays keep only the
+// latest per (key, filename), so the relay IS the shared state. Devices that
+// share the sync key (temp for quick pairing, or your permanent nostr key) sync.
+//
+// v1 limits: small JSON-LD only (nostr event size cap, ~60KB) - not media;
+// public/plaintext (encryption is the first follow-up); last-write-wins.
+"use strict";
+var KIND = 30078;
+var PIM = "http://www.w3.org/ns/pim/space#";
+var DEFAULT_RELAYS = ["wss://nos.lol","wss://relay.damus.io"];
+var LS_KEY = "sync.key", LS_FOLDER = "sync.folder", LS_RELAYS = "sync.relays";
+var app = document.getElementById("app");
+var STORAGE = null;
+var SK = localStorage.getItem(LS_KEY) || "";
+var FOLDER = localStorage.getItem(LS_FOLDER) || "public/notes/";
+var RELAYS = (function(){ try{ return JSON.parse(localStorage.getItem(LS_RELAYS)) || DEFAULT_RELAYS; }catch(e){ return DEFAULT_RELAYS; } })();
+
+function authFetch(u,o){ return ((window.xlogin && window.xlogin.authFetch) || fetch)(u,o); }
+function me(){ return window.xlogin && window.xlogin.id; }
+function esc(s){ return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];}); }
+function idOf(v){ return typeof v==="string"?v:(v&&v["@id"])||null; }
+function valOf(v){ if(v==null) return null; if(typeof v!=="object") return v; if(Array.isArray(v)) return v.length?valOf(v[0]):null; return v["@value"]||v["@id"]||null; }
+function subjects(d){ return Array.isArray(d["@graph"])?d["@graph"]:(Array.isArray(d)?d:[d]); }
+
+// ---- pod ----
+function getLd(u){ return authFetch(u,{headers:{Accept:"application/ld+json"}}).then(function(r){ return r.ok?r.json().catch(function(){return null;}):null; }).catch(function(){return null;}); }
+function getRaw(u){ return authFetch(u,{headers:{Accept:"*/*"}}).then(function(r){ return r.ok?r.text().then(function(t){ return {text:t, ct:r.headers.get("content-type")||""}; }):null; }).catch(function(){return null;}); }
+function putRaw(u,body,ct){ return authFetch(u,{method:"PUT",headers:{"Content-Type":ct||"application/ld+json"},body:body}).then(function(r){ return r.ok; }).catch(function(){return false;}); }
+function ensureContainer(u){ return authFetch(u,{method:"HEAD"}).then(function(r){ if(r.ok) return; return authFetch(u,{method:"PUT",headers:{"Content-Type":"text/turtle","Link":'<http://www.w3.org/ns/ldp#BasicContainer>; rel="type"'},body:""}); }).catch(function(){}); }
+function discoverStorage(webid){
+  return getLd(webid.replace(/#.*$/,"")).then(function(doc){
+    if(doc){ var s=subjects(doc)[0]||{}; var id=valOf(s["pim:storage"]||s[PIM+"storage"]||s["storage"]); if(id){ try{ return new URL(id,webid).href.replace(/\/?$/,"/"); }catch(e){} } }
+    return new URL(webid).origin + "/";
+  }).catch(function(){ try{ return new URL(webid).origin+"/"; }catch(e){ return null; } });
+}
+function listContainer(u){
+  return getLd(u).then(function(doc){
+    if(!doc) return [];
+    var s = subjects(doc)[0]||{};
+    var c = s["ldp:contains"]||s["http://www.w3.org/ns/ldp#contains"]||s["contains"]||[];
+    if(!Array.isArray(c)) c=[c];
+    return c.map(function(x){ return idOf(x)||x; }).filter(function(x){ return typeof x==="string"; }).map(function(x){ return new URL(x,u).href; });
+  });
+}
+function folderUrl(){ return STORAGE ? (STORAGE + FOLDER.replace(/^\/+/,"").replace(/\/?$/,"/")) : null; }
+function rel(u){ var f=folderUrl(); return decodeURIComponent(u.slice(f.length)); }
+
+// ---- nostr crypto (lazy; reuses the nostr app's @noble/secp256k1 approach) ----
+var _secp;
+function secp(){ return _secp || (_secp = import("https://esm.sh/@noble/secp256k1@1.7.1")); }
+function sha256hex(s){ return crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)).then(function(b){ return [].map.call(new Uint8Array(b), function(x){ return x.toString(16).padStart(2,"0"); }).join(""); }); }
+function genKey(){ return secp().then(function(s){ return s.utils.bytesToHex(s.utils.randomPrivateKey()); }); }
+function pubkey(sk){ return secp().then(function(s){ return s.utils.bytesToHex(s.schnorr.getPublicKey(sk)); }); }
+function signEvent(ev, sk){
+  return secp().then(function(s){
+    ev.pubkey = s.utils.bytesToHex(s.schnorr.getPublicKey(sk));
+    ev.created_at = ev.created_at || Math.floor(Date.now()/1000);
+    return sha256hex(JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content])).then(function(id){
+      ev.id = id;
+      return Promise.resolve(s.schnorr.sign(ev.id, sk)).then(function(sig){ ev.sig = s.utils.bytesToHex(sig); return ev; });
+    });
+  });
+}
+
+// ---- relays ----
+function publish(ev){
+  return Promise.all(RELAYS.map(function(url){ return new Promise(function(res){
+    var ws, done=false; function fin(v){ if(done)return; done=true; try{ws.close();}catch(e){} res(v); }
+    try{ ws=new WebSocket(url); }catch(e){ return res(false); }
+    ws.onopen=function(){ ws.send(JSON.stringify(["EVENT",ev])); };
+    ws.onmessage=function(m){ try{ var d=JSON.parse(m.data); if(d[0]==="OK"&&d[1]===ev.id) fin(d[2]===true); }catch(e){} };
+    ws.onerror=function(){ fin(false); };
+    setTimeout(function(){ fin(false); }, 9000);
+  }); })).then(function(rs){ return rs.some(Boolean); });
+}
+function query(filter){
+  var got={};
+  return Promise.all(RELAYS.map(function(url){ return new Promise(function(res){
+    var ws, done=false, sub="s"+Math.random().toString(36).slice(2,8);
+    function fin(){ if(done)return; done=true; try{ws.close();}catch(e){} res(); }
+    try{ ws=new WebSocket(url); }catch(e){ return res(); }
+    ws.onopen=function(){ ws.send(JSON.stringify(["REQ",sub,filter])); };
+    ws.onmessage=function(m){ try{ var d=JSON.parse(m.data);
+      if(d[0]==="EVENT"&&d[1]===sub){ var ev=d[2]; var dt=(ev.tags.find(function(t){return t[0]==="d";})||[])[1]||ev.id; if(!got[dt]||ev.created_at>got[dt].created_at) got[dt]=ev; }
+      else if((d[0]==="EOSE"&&d[1]===sub)) fin();
+    }catch(e){} };
+    ws.onerror=function(){ fin(); };
+    setTimeout(fin, 9000);
+  }); })).then(function(){ return Object.keys(got).map(function(k){ return got[k]; }); });
+}
+
+// ---- push / pull ----
+function busy(on){ document.querySelectorAll("button").forEach(function(b){ b.disabled=on; }); }
+function log(msg, cls){ var el=document.getElementById("log"); if(!el) return; var line=document.createElement("div"); if(cls) line.className=cls; line.textContent=msg; el.appendChild(line); el.scrollTop=el.scrollHeight; }
+
+function push(){
+  if(!SK){ log("Set a sync key first.","l-bad"); return; }
+  var folder=folderUrl(); if(!folder){ log("Pod not ready.","l-bad"); return; }
+  busy(true); log("Push: reading "+FOLDER+" …");
+  listContainer(folder).then(function(urls){
+    var files=urls.filter(function(u){ return !u.endsWith("/")&&!u.split("/").pop().match(/^\./); });
+    if(!files.length){ log("Nothing to push (folder empty).","l-bad"); busy(false); return; }
+    var n=0, skip=0, fail=0;
+    return files.reduce(function(p,u){ return p.then(function(){
+      return getRaw(u).then(function(got){
+        if(!got) { return; }
+        if(got.text.length>60000){ skip++; log("skip (too big): "+rel(u)); return; }
+        return signEvent({kind:KIND, tags:[["d",rel(u)],["ct",got.ct.split(";")[0]||"application/ld+json"]], content:got.text}, SK).then(function(ev){
+          return publish(ev).then(function(ok){ if(ok){ n++; log("pushed "+rel(u),"ok"); } else { fail++; log("FAILED "+rel(u),"l-bad"); } });
+        });
+      });
+    }); }, Promise.resolve()).then(function(){ log("Done. Pushed "+n+(skip?(", "+skip+" skipped"):"")+(fail?(", "+fail+" failed"):"")+".","ok"); busy(false); });
+  }).catch(function(e){ log("Error: "+(e&&e.message||e),"l-bad"); busy(false); });
+}
+
+function pull(){
+  if(!SK){ log("Set a sync key first.","l-bad"); return; }
+  var folder=folderUrl(); if(!folder){ log("Pod not ready.","l-bad"); return; }
+  busy(true); log("Pull: querying relays …");
+  pubkey(SK).then(function(pk){
+    return query({authors:[pk], kinds:[KIND]}).then(function(evs){
+      if(!evs.length){ log("No events found for this sync key.","l-bad"); busy(false); return; }
+      log("Found "+evs.length+" item(s). Writing to "+FOLDER+" …");
+      return ensureContainer(folder).then(function(){
+        var n=0, fail=0;
+        return evs.reduce(function(p,ev){ return p.then(function(){
+          var d=(ev.tags.find(function(t){return t[0]==="d";})||[])[1]; if(!d) return;
+          var ct=(ev.tags.find(function(t){return t[0]==="ct";})||[])[1]||"application/ld+json";
+          return putRaw(folder+encodeURIComponent(d), ev.content, ct).then(function(ok){ if(ok){ n++; log("pulled "+d,"ok"); } else { fail++; log("FAILED "+d,"l-bad"); } });
+        }); }, Promise.resolve()).then(function(){ log("Done. Pulled "+n+(fail?(", "+fail+" failed"):"")+" into "+FOLDER+".","ok"); busy(false); });
+      });
+    });
+  }).catch(function(e){ log("Error: "+(e&&e.message||e),"l-bad"); busy(false); });
+}
+
+// ---- key actions ----
+function setKey(sk){ SK=sk.trim(); localStorage.setItem(LS_KEY,SK); render(); }
+function newTempKey(){ genKey().then(function(sk){ setKey(sk); log("Generated a new temp sync key. Copy it to your other device.","ok"); }).catch(function(e){ log("Keygen failed (needs network for crypto lib): "+(e&&e.message||e),"l-bad"); }); }
+
+// ---- UI ----
+function render(){
+  if(!me()){ app.innerHTML='<div class="card"><h3>sync</h3><p>Sync a folder of small JSON-LD resources between your pods/devices over nostr relays — works on a LAN or the public internet.</p><p class="muted">Sign in (login pill, bottom-right) to begin.</p></div>'; return; }
+  pubkeyLabel().then(function(pk){
+    app.innerHTML =
+      '<div class="card"><h3>Sync key (did:nostr)</h3>'+
+      '<p class="hint">Devices that share this key sync together. Use a temp key to pair, or paste your permanent nostr key.</p>'+
+      '<label>Secret key (share this between your devices)</label><input id="sk" value="'+esc(SK)+'" placeholder="hex private key" spellcheck="false">'+
+      (pk?'<div class="pk">group id (public): '+esc(pk)+'</div>':'')+
+      '<div class="row" style="margin-top:.5rem"><button id="setk">Use this key</button><button class="ghost" id="newk">New temp key</button></div></div>'+
+      '<div class="card"><h3>Folder &amp; relays</h3>'+
+      '<label>Folder (relative to your pod)</label><input id="folder" value="'+esc(FOLDER)+'" placeholder="public/notes/">'+
+      '<label>Relays (one per line)</label><input id="relays" value="'+esc(RELAYS.join(", "))+'">'+
+      '<div class="warn">v1 syncs small JSON-LD only (not media), public/plaintext, last-write-wins. The crypto lib loads from esm.sh (needs network).</div></div>'+
+      '<div class="card"><div class="row"><button id="push">Push &#8593; to relays</button><button id="pull">Pull &#8595; to this pod</button><span class="hint">push from one device, pull on the other</span></div></div>'+
+      '<div class="card"><h3>Log</h3><div id="log" class="muted">Ready.</div></div>';
+    document.getElementById("setk").onclick=function(){ FOLDER=document.getElementById("folder").value.trim()||"public/notes/"; localStorage.setItem(LS_FOLDER,FOLDER); setRelaysFromInput(); setKey(document.getElementById("sk").value); };
+    document.getElementById("newk").onclick=newTempKey;
+    document.getElementById("push").onclick=function(){ saveForm(); push(); };
+    document.getElementById("pull").onclick=function(){ saveForm(); pull(); };
+  });
+}
+function saveForm(){ var f=document.getElementById("folder"); if(f){ FOLDER=f.value.trim()||"public/notes/"; localStorage.setItem(LS_FOLDER,FOLDER); } setRelaysFromInput(); var s=document.getElementById("sk"); if(s&&s.value.trim()){ SK=s.value.trim(); localStorage.setItem(LS_KEY,SK); } }
+function setRelaysFromInput(){ var r=document.getElementById("relays"); if(r){ var list=r.value.split(/[,\s]+/).filter(function(x){return x.indexOf("wss://")===0;}); if(list.length){ RELAYS=list; localStorage.setItem(LS_RELAYS,JSON.stringify(RELAYS)); } } }
+function pubkeyLabel(){ return SK ? pubkey(SK).catch(function(){return null;}) : Promise.resolve(null); }
+
+function start(){
+  if(!me()){ render(); return; }
+  discoverStorage(me()).then(function(s){ STORAGE=s; render(); }).catch(function(){ render(); });
+}
+document.addEventListener("xlogin", start);
+document.addEventListener("xlogout", function(){ STORAGE=null; render(); });
+start();
+</script>
+</body>
+</html>

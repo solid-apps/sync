@@ -1,0 +1,14 @@
+{
+  "name": "sync",
+  "short_name": "sync",
+  "description": "Sync a folder of small JSON-LD resources between your pods/devices over nostr relays — LAN or public, did:nostr keys.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#2a3140",
+  "theme_color": "#2a3140",
+  "handles": [],
+  "icons": [
+    { "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
